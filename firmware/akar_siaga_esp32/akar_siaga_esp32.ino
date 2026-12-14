@@ -223,6 +223,7 @@ void ujiLoad() {
 }
 const char* stTxt(int8_t v) { return v < 0 ? "belum diuji" : (v ? "OK" : "GAGAL"); }
 const char* kondTxt(int8_t k) { return k < 0 ? "belum diuji" : (k ? "lembap" : "kering"); }
+String fnum(double v, int d) { char b[24]; snprintf(b, sizeof(b), "%.*f", d, v); return String(b); }
 String pick(bool ok, const String &v) { return ok ? v : String("belum diuji"); }
 String jp(const char *k, const String &v, bool last = false) {
   String x = v; x.replace("\"", "'");
@@ -236,7 +237,7 @@ String ujiLine() {
   auto kv = [&](const String &k, const String &v) { s += k; s += '='; s += v; s += ';'; };
   for (int i = 0; i < 8; i++) kv(String("st") + (i + 1), uji.st[i] < 0 ? String("-") : String((int)uji.st[i]));
   kv("adc", uji.st[0] < 0 ? String("-") : String(uji.soilAdc));
-  kv("suhu", (uji.st[1] < 0 || isnan(uji.suhu)) ? String("-") : String(uji.suhu, 1));
+  kv("suhu", (uji.st[1] < 0 || isnan(uji.suhu)) ? String("-") : fnum(uji.suhu, 1));
   kv("rh", (uji.st[1] < 0 || uji.rh < 0) ? String("-") : String(uji.rh));
   kv("air", uji.floatAda < 0 ? String("-") : String((int)uji.floatAda));
   kv("relay", uji.st[3] < 0 ? String("-") : String((int)uji.relayBits));
@@ -244,7 +245,7 @@ String ujiLine() {
   kv("pompa_ml", uji.st[4] < 0 ? String("-") : String(uji.pumpMl));
   kv("sis_langkah", uji.st[6] < 0 ? String("-") : String((int)__builtin_popcount(uji.sisBits)));
   kv("sis_ms", uji.st[6] < 0 ? String("-") : String(uji.sisMs));
-  kv("volt", isnan(uji.volt) ? String("-") : String(uji.volt, 2));
+  kv("volt", isnan(uji.volt) ? String("-") : fnum(uji.volt, 2));
   for (int i = 0; i < 3; i++) {
     const UjiTrial &t = uji.t[i];
     String n = String("p") + (i + 1) + "_";
@@ -267,7 +268,7 @@ String ujiJson() {
 
   bool d = uji.st[1] >= 0;
   j += "\"2_dht22\":{";
-  j += jp("suhu_C", pick(d, isnan(uji.suhu) ? String("tidak terbaca") : String(uji.suhu, 1)));
+  j += jp("suhu_C", pick(d, isnan(uji.suhu) ? String("tidak terbaca") : fnum(uji.suhu, 1)));
   j += jp("rh_persen", pick(d, uji.rh < 0 ? String("tidak terbaca") : String(uji.rh)));
   j += jp("status", stTxt(uji.st[1]), true); j += "},";
 
@@ -281,7 +282,7 @@ String ujiJson() {
   j += jp("status", stTxt(uji.st[3]), true); j += "},";
 
   j += "\"5_pompa_dan_selang\":{";
-  j += jp("debit_waktu", pick(uji.st[4] >= 0, String(uji.pumpMs / 1000.0, 1) + " detik / ~" + String(uji.pumpMl) + " mL (estimasi)"));
+  j += jp("debit_waktu", pick(uji.st[4] >= 0, fnum(uji.pumpMs / 1000.0, 1) + " detik / ~" + String(uji.pumpMl) + " mL (estimasi)"));
   j += jp("status", stTxt(uji.st[4]), true); j += "},";
 
   j += "\"6_led_dan_buzzer\":{";
@@ -290,11 +291,11 @@ String ujiJson() {
 
   j += "\"7_sistem_keseluruhan\":{";
   j += jp("urutan_kerja", pick(uji.st[6] >= 0, String((int)__builtin_popcount(uji.sisBits)) +
-        "/5 langkah OK dalam " + String(uji.sisMs / 1000.0, 1) + " detik (sensor tanah, float, relay ON, relay OFF, baca ulang sensor)"));
+        "/5 langkah OK dalam " + fnum(uji.sisMs / 1000.0, 1) + " detik (sensor tanah, float, relay ON, relay OFF, baca ulang sensor)"));
   j += jp("status", stTxt(uji.st[6]), true); j += "},";
 
   j += "\"8_sumber_daya\":{";
-  j += jp("tegangan_terukur", pick(!isnan(uji.volt), String(uji.volt, 2) + " V (input manual dari multimeter)"));
+  j += jp("tegangan_terukur", pick(!isnan(uji.volt), fnum(uji.volt, 2) + " V (input manual dari multimeter)"));
   j += jp("status", stTxt(uji.st[7]), true); j += "}},";
 
   j += "\"percobaan_penyiraman\":[";
@@ -304,7 +305,7 @@ String ujiJson() {
     j += "{"; j += jp("percobaan", String(i + 1));
     j += jp("kondisi_awal_tanah", kondTxt(t.kAwal));
     j += jp("nilai_sensor_awal", pick(t.kAwal >= 0, String("ADC ") + String(t.rawAwal) + " (" + String((int)t.pctAwal) + "%)"));
-    j += jp("durasi_pompa_detik", pick(ran, String(t.durMs / 1000.0, 1)));
+    j += jp("durasi_pompa_detik", pick(ran, fnum(t.durMs / 1000.0, 1)));
     j += jp("volume_air_mL", pick(ran, String(t.ml)));
     j += jp("kondisi_akhir", t.kAkhir >= 0
         ? String(kondTxt(t.kAkhir)) + " (ADC " + String(t.rawAkhir) + ", " + String((int)t.pctAkhir) + "%)"
@@ -316,7 +317,7 @@ String ujiJson() {
   j += "\"pembacaan_langsung\":{";
   j += jp("adc_tanah", String(rawSoil));
   j += jp("kelembapan_tanah_persen", String(soilPct));
-  j += jp("suhu_C", temp > -50 ? String(temp, 1) : String("tidak terbaca"));
+  j += jp("suhu_C", temp > -50 ? fnum(temp, 1) : String("tidak terbaca"));
   j += jp("rh_persen", String(hum));
   j += jp("air_tangki", waterOk() ? "ada" : "habis");
   j += jp("pompa", pumpOn ? "ON" : "OFF", true); j += "},";
@@ -336,12 +337,12 @@ void ujiSet(String c) {
   if (i < 1) return;
   String k = c.substring(0, i), v = c.substring(i + 1);
   if (k == "volt") {
-    uji.volt = v.toFloat();
+    uji.volt = (float)atof(v.c_str());
     uji.st[7] = (uji.volt >= 4.5f && uji.volt <= 5.5f) ? 1 : 0;
   } else if (k.length() == 3 && k.startsWith("ml") && k.charAt(2) >= '1' && k.charAt(2) <= '3') {
     uji.t[k.charAt(2) - '1'].ml = constrain(v.toInt(), 0, 60000);
   } else if (k.length() == 3 && k.startsWith("st") && k.charAt(2) >= '1' && k.charAt(2) <= '8') {
-    uji.st[k.charAt(2) - '1'] = (v == "1" || v.equalsIgnoreCase("ok")) ? 1 : 0;
+    uji.st[k.charAt(2) - '1'] = (v == "1" || v == "ok" || v == "OK") ? 1 : 0;
   } else return;
   ujiSave();
 }
