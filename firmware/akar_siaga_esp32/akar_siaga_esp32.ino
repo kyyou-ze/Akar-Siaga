@@ -62,6 +62,25 @@ void readSensors();
 unsigned long calUntil = 0;   // mode kalibrasi aktif sampai waktu ini
 bool calActive() { return calUntil != 0 && (long)(calUntil - millis()) > 0; }
 
+// ---------- Data Pengujian (8 titik uji + 3 percobaan penyiraman = 32 isian) ----------
+enum { UJ_NONE = 0, UJ_AKT, UJ_SIS, UJ_SIRAM };
+#define UJ_PUMP_MS   5000UL    // lama pompa pada uji aktuator (klik 7)
+#define UJ_SIS_MS    3000UL    // lama pompa pada uji sistem (klik 8)
+#define UJ_SETTLE_MS 20000UL   // jeda sebelum kondisi akhir tanah dibaca (klik 9)
+struct UjiTrial { int8_t kAwal, kAkhir, pctAwal, pctAkhir; int16_t rawAwal, rawAkhir; uint16_t durMs, ml; };
+struct Uji {
+  int8_t st[8];                // status titik 1-8: -1 belum diuji, 0 GAGAL, 1 OK
+  int16_t soilAdc, rh;
+  float suhu, volt;
+  int8_t floatAda;             // 1 air ada, 0 air habis, -1 belum
+  uint8_t relayBits, sisBits, nextTrial;
+  uint16_t pumpMs, pumpMl, sisMs;
+  UjiTrial t[3];
+};
+Uji uji;
+int ujMode = UJ_NONE, ujStep = 0;
+unsigned long ujT = 0;
+
 bool timeOk() { return time(nullptr) > 1700000000; }
 bool waterOk() { return digitalRead(PIN_FLOAT) == (fpol ? HIGH : LOW); }
 
@@ -93,7 +112,7 @@ bool inNoWater() {
   return nw1 < nw2 ? (h >= nw1 && h < nw2) : (h >= nw1 || h < nw2);
 }
 bool paused() { return pauseUntil != 0 && (long)(pauseUntil - millis()) > 0; }   
-bool autoAllowed() { return !paused() && !inNoWater() && !calActive(); }
+bool autoAllowed() { return !paused() && !inNoWater() && !calActive() && ujMode == UJ_NONE; }
 long tankMl() {                                  
   if (tankCap <= 0) return -1;
   long used = (long)(totSec - tankBase) * flowMl;
@@ -191,10 +210,146 @@ String cfgLine() {
            dhtType, cloudOn, totSec, dayCount, tankCap, tankMl(), nw1, nw2);
   return String(b);
 }
+// ---------- Data Pengujian: simpan, format, perintah ----------
+void ujiSave() { prefs.putBytes("uji", &uji, sizeof(uji)); }
+void ujiReset() {
+  memset(&uji, 0xFF, sizeof(uji));       // semua isian = "belum diuji"
+  uji.relayBits = 0; uji.sisBits = 0; uji.nextTrial = 0;
+}
+void ujiLoad() {
+  if (prefs.getBytesLength("uji") == sizeof(uji)) prefs.getBytes("uji", &uji, sizeof(uji));
+  else ujiReset();
+  if (uji.nextTrial > 2) uji.nextTrial = 0;
+}
+const char* stTxt(int8_t v) { return v < 0 ? "belum diuji" : (v ? "OK" : "GAGAL"); }
+const char* kondTxt(int8_t k) { return k < 0 ? "belum diuji" : (k ? "lembap" : "kering"); }
+String pick(bool ok, const String &v) { return ok ? v : String("belum diuji"); }
+String jp(const char *k, const String &v, bool last = false) {
+  String x = v; x.replace("\"", "'");
+  String r = "\""; r += k; r += "\":\""; r += x; r += "\""; if (!last) r += ",";
+  return r;
+}
+
+// Satu baris ringkas untuk sinkron ke server: U:key=value;...   ("-" = belum diuji)
+String ujiLine() {
+  String s = "U:";
+  auto kv = [&](const String &k, const String &v) { s += k; s += '='; s += v; s += ';'; };
+  for (int i = 0; i < 8; i++) kv(String("st") + (i + 1), uji.st[i] < 0 ? String("-") : String((int)uji.st[i]));
+  kv("adc", uji.st[0] < 0 ? String("-") : String(uji.soilAdc));
+  kv("suhu", (uji.st[1] < 0 || isnan(uji.suhu)) ? String("-") : String(uji.suhu, 1));
+  kv("rh", (uji.st[1] < 0 || uji.rh < 0) ? String("-") : String(uji.rh));
+  kv("air", uji.floatAda < 0 ? String("-") : String((int)uji.floatAda));
+  kv("relay", uji.st[3] < 0 ? String("-") : String((int)uji.relayBits));
+  kv("pompa_ms", uji.st[4] < 0 ? String("-") : String(uji.pumpMs));
+  kv("pompa_ml", uji.st[4] < 0 ? String("-") : String(uji.pumpMl));
+  kv("sis_langkah", uji.st[6] < 0 ? String("-") : String((int)__builtin_popcount(uji.sisBits)));
+  kv("sis_ms", uji.st[6] < 0 ? String("-") : String(uji.sisMs));
+  kv("volt", isnan(uji.volt) ? String("-") : String(uji.volt, 2));
+  for (int i = 0; i < 3; i++) {
+    const UjiTrial &t = uji.t[i];
+    String n = String("p") + (i + 1) + "_";
+    kv(n + "kond", kondTxt(t.kAwal));
+    kv(n + "adc", t.kAwal < 0 ? String("-") : String(t.rawAwal));
+    kv(n + "ms", t.durMs == 0xFFFF ? String("-") : String(t.durMs));
+    kv(n + "ml", t.durMs == 0xFFFF ? String("-") : String(t.ml));
+    kv(n + "akhir", kondTxt(t.kAkhir));
+    kv(n + "akhir_adc", t.kAkhir < 0 ? String("-") : String(t.rawAkhir));
+  }
+  return s;
+}
+
+// JSON berlabel: mudah dibaca AI/chat. Nilai yang belum diuji tertulis "belum diuji".
+String ujiJson() {
+  String j = "{\"pengujian\":{";
+  j += "\"1_sensor_kelembapan_tanah\":{";
+  j += jp("nilai_adc", pick(uji.st[0] >= 0, String(uji.soilAdc)));
+  j += jp("status", stTxt(uji.st[0]), true); j += "},";
+
+  bool d = uji.st[1] >= 0;
+  j += "\"2_dht22\":{";
+  j += jp("suhu_C", pick(d, isnan(uji.suhu) ? String("tidak terbaca") : String(uji.suhu, 1)));
+  j += jp("rh_persen", pick(d, uji.rh < 0 ? String("tidak terbaca") : String(uji.rh)));
+  j += jp("status", stTxt(uji.st[1]), true); j += "},";
+
+  j += "\"3_float_switch\":{";
+  j += jp("deteksi", pick(uji.floatAda >= 0, String(uji.floatAda ? "air ada (tangki terisi)" : "air habis (tangki kosong)")));
+  j += jp("status", stTxt(uji.st[2]), true); j += "},";
+
+  j += "\"4_relay\":{";
+  j += jp("respons", pick(uji.st[3] >= 0, String("ON=LOW ") + ((uji.relayBits & 1) ? "sesuai" : "tidak sesuai") +
+                                           ", OFF=HIGH " + ((uji.relayBits & 2) ? "sesuai" : "tidak sesuai")));
+  j += jp("status", stTxt(uji.st[3]), true); j += "},";
+
+  j += "\"5_pompa_dan_selang\":{";
+  j += jp("debit_waktu", pick(uji.st[4] >= 0, String(uji.pumpMs / 1000.0, 1) + " detik / ~" + String(uji.pumpMl) + " mL (estimasi)"));
+  j += jp("status", stTxt(uji.st[4]), true); j += "},";
+
+  j += "\"6_led_dan_buzzer\":{";
+  j += jp("respons", pick(uji.st[5] >= 0, String("LED merah, biru, hijau, kuning menyala berurutan; buzzer bunyi 2x")));
+  j += jp("status", stTxt(uji.st[5]), true); j += "},";
+
+  j += "\"7_sistem_keseluruhan\":{";
+  j += jp("urutan_kerja", pick(uji.st[6] >= 0, String((int)__builtin_popcount(uji.sisBits)) +
+        "/5 langkah OK dalam " + String(uji.sisMs / 1000.0, 1) + " detik (sensor tanah, float, relay ON, relay OFF, baca ulang sensor)"));
+  j += jp("status", stTxt(uji.st[6]), true); j += "},";
+
+  j += "\"8_sumber_daya\":{";
+  j += jp("tegangan_terukur", pick(!isnan(uji.volt), String(uji.volt, 2) + " V (input manual dari multimeter)"));
+  j += jp("status", stTxt(uji.st[7]), true); j += "}},";
+
+  j += "\"percobaan_penyiraman\":[";
+  for (int i = 0; i < 3; i++) {
+    const UjiTrial &t = uji.t[i];
+    bool ran = t.durMs != 0xFFFF;
+    j += "{"; j += jp("percobaan", String(i + 1));
+    j += jp("kondisi_awal_tanah", kondTxt(t.kAwal));
+    j += jp("nilai_sensor_awal", pick(t.kAwal >= 0, String("ADC ") + String(t.rawAwal) + " (" + String((int)t.pctAwal) + "%)"));
+    j += jp("durasi_pompa_detik", pick(ran, String(t.durMs / 1000.0, 1)));
+    j += jp("volume_air_mL", pick(ran, String(t.ml)));
+    j += jp("kondisi_akhir", t.kAkhir >= 0
+        ? String(kondTxt(t.kAkhir)) + " (ADC " + String(t.rawAkhir) + ", " + String((int)t.pctAkhir) + "%)"
+        : String(t.kAwal >= 0 ? "belum selesai" : "belum diuji"), true);
+    j += (i < 2) ? "}," : "}";
+  }
+  j += "],";
+
+  j += "\"pembacaan_langsung\":{";
+  j += jp("adc_tanah", String(rawSoil));
+  j += jp("kelembapan_tanah_persen", String(soilPct));
+  j += jp("suhu_C", temp > -50 ? String(temp, 1) : String("tidak terbaca"));
+  j += jp("rh_persen", String(hum));
+  j += jp("air_tangki", waterOk() ? "ada" : "habis");
+  j += jp("pompa", pumpOn ? "ON" : "OFF", true); j += "},";
+
+  j += jp("catatan", String("Volume air = durasi pompa x flow ") + String(flowMl) + " mL/detik (estimasi; bisa diganti nilai ukur lewat perintah U:ml1=..). "
+                     "Status relay/pompa/sistem dinilai otomatis oleh alat; LED/buzzer dinilai OK bila perintah dijalankan, ubah manual lewat U:st6=0 bila tidak terlihat/terdengar. "
+                     "Tegangan sumber daya diisi manual (U:volt=..).", true);
+  j += "}";
+  return j;
+}
+
+// Perintah dari server/web:  U:clr | U:volt=4.98 | U:ml1=150 | U:st6=0
+void ujiSet(String c) {
+  c.trim();
+  if (c == "clr") { ujiReset(); ujiSave(); return; }
+  int i = c.indexOf('=');
+  if (i < 1) return;
+  String k = c.substring(0, i), v = c.substring(i + 1);
+  if (k == "volt") {
+    uji.volt = v.toFloat();
+    uji.st[7] = (uji.volt >= 4.5f && uji.volt <= 5.5f) ? 1 : 0;
+  } else if (k.length() == 3 && k.startsWith("ml") && k.charAt(2) >= '1' && k.charAt(2) <= '3') {
+    uji.t[k.charAt(2) - '1'].ml = constrain(v.toInt(), 0, 60000);
+  } else if (k.length() == 3 && k.startsWith("st") && k.charAt(2) >= '1' && k.charAt(2) <= '8') {
+    uji.st[k.charAt(2) - '1'] = (v == "1" || v.equalsIgnoreCase("ok")) ? 1 : 0;
+  } else return;
+  ujiSave();
+}
+
 String allLines() {
   String s = statusLine(); s += '\n';
   for (int i = 0; i < 4; i++) { s += schedLine(i); s += '\n'; }
-  s += cfgLine();
+  s += cfgLine(); s += '\n'; s += ujiLine();
   return s;
 }
 
@@ -235,6 +390,7 @@ void handleCmd(String s) {
   else if (s == "K:D") rawDry = rawSoil;
   else if (s == "K:W") rawWet = rawSoil;
   else if (s == "K:R") { tankBase = totSec; prefs.putULong("tbase", tankBase); return; }
+  else if (s.startsWith("U:")) { ujiSet(s.substring(2)); return; }
   else if (s.startsWith("PZ:")) {
     long m = s.substring(3).toInt();
     if (m <= 0) pauseUntil = 0;
@@ -299,6 +455,7 @@ void handleCmd(String s) {
 // ---------- Jaringan ----------
 void startWeb() {
   server.on("/api/all", []() { server.send(200, "text/plain", allLines()); });
+  server.on("/api/uji", []() { server.send(200, "application/json", ujiJson()); });
   server.on("/api/status", []() { server.send(200, "text/plain", statusLine()); });
   server.on("/api/cmd", []() { handleCmd(server.arg("c")); server.send(200, "text/plain", "OK"); });
   server.begin();
@@ -469,6 +626,89 @@ void soilLeds() {
   digitalWrite(PIN_LED_KERING, basah ? LOW : HIGH);
 }
 
+// ---------- Pengujian otomatis (dipicu tombol 6-10 klik) ----------
+void ujiAkhiri(bool ok) {
+  ujMode = UJ_NONE; ujiSave();
+  if (ok) beepRaw(2, 80); else beepRaw(1, 700);
+}
+
+// Klik 6: uji sensor tanah, DHT22, float switch (titik 1-3)
+void ujiSensor() {
+  readSensors();
+  uji.soilAdc = rawSoil; uji.st[0] = sensorOk ? 1 : 0;
+  bool d = (dhtFail == 0 && temp > -50);
+  uji.suhu = d ? temp : NAN; uji.rh = d ? hum : -1; uji.st[1] = d ? 1 : 0;
+  uji.floatAda = waterOk() ? 1 : 0; uji.st[2] = 1;      // pembacaan float valid (ada/habis keduanya sah)
+  ujiSave();
+  if (uji.st[0] && uji.st[1]) beepRaw(2, 80); else beepRaw(1, 700);
+}
+
+// Klik 7: uji aktuator (relay, pompa+selang, LED, buzzer) | klik 8: uji sistem | klik 9: percobaan siram
+void ujiMulai(int mode) {
+  readSensors();
+  if (!waterOk() || (mode != UJ_AKT && !sensorOk)) {    // pompa tidak boleh jalan tanpa air
+    if (mode == UJ_AKT) { uji.st[4] = 0; uji.pumpMs = 0; uji.pumpMl = 0; }
+    if (mode == UJ_SIS) { uji.st[6] = 0; uji.sisBits = sensorOk ? 1 : 0; uji.sisMs = 0; }
+    ujiSave(); beepRaw(1, 700); return;
+  }
+  ujT = millis(); ujStep = 0;
+  if (mode == UJ_AKT) {
+    int pins[4] = {PIN_LED_M, PIN_LED_B, PIN_LED_BASAH, PIN_LED_KERING};
+    for (int i = 0; i < 4; i++) { digitalWrite(pins[i], HIGH); delay(150); digitalWrite(pins[i], LOW); }
+    int old = buzzOn; buzzOn = 1; beepRaw(2, 100); buzzOn = old;
+    uji.st[5] = 1;
+    setPump(true, UJ_PUMP_MS);
+    uji.relayBits = (pumpOn && digitalRead(PIN_RELAY) == LOW) ? 1 : 0;
+  } else if (mode == UJ_SIS) {
+    uji.sisBits = 3;                                     // bit0 sensor tanah OK, bit1 air terdeteksi
+    setPump(true, UJ_SIS_MS);
+    if (pumpOn && digitalRead(PIN_RELAY) == LOW) uji.sisBits |= 4;
+  } else {
+    int n = uji.nextTrial % 3;
+    beepRaw(n + 1, 120);                                 // bunyi = nomor percobaan
+    memset(&uji.t[n], 0xFF, sizeof(UjiTrial));
+    uji.t[n].rawAwal = rawSoil; uji.t[n].pctAwal = soilPct;
+    uji.t[n].kAwal = soilPct < effMin() ? 0 : 1;
+    setPump(true, (unsigned long)runSec * 1000UL);
+  }
+  ujMode = mode;
+}
+
+void ujiLoop() {
+  if (ujMode == UJ_NONE) return;
+  if (ujMode == UJ_AKT) {
+    if (pumpOn) return;
+    unsigned long dur = lastRun - pumpStart;
+    if (digitalRead(PIN_RELAY) == HIGH) uji.relayBits |= 2;
+    uji.pumpMs = dur; uji.pumpMl = dur * (unsigned long)flowMl / 1000UL;
+    uji.st[3] = (uji.relayBits == 3) ? 1 : 0;
+    uji.st[4] = (dur + 300 >= UJ_PUMP_MS && waterOk()) ? 1 : 0;
+    ujiAkhiri(uji.st[3] && uji.st[4]);
+  } else if (ujMode == UJ_SIS) {
+    if (pumpOn) return;
+    if (digitalRead(PIN_RELAY) == HIGH) uji.sisBits |= 8;
+    readSensors();
+    if (sensorOk) uji.sisBits |= 16;
+    uji.sisMs = millis() - ujT;
+    uji.st[6] = (uji.sisBits == 31) ? 1 : 0;
+    ujiAkhiri(uji.st[6]);
+  } else {
+    int n = uji.nextTrial % 3;
+    UjiTrial &t = uji.t[n];
+    if (ujStep == 0) {
+      if (pumpOn) return;
+      unsigned long dur = lastRun - pumpStart;
+      t.durMs = dur; t.ml = dur * (unsigned long)flowMl / 1000UL;
+      ujT = millis(); ujStep = 1; return;
+    }
+    if (millis() - ujT < UJ_SETTLE_MS) return;
+    readSensors();
+    t.rawAkhir = rawSoil; t.pctAkhir = soilPct; t.kAkhir = soilPct < effMin() ? 0 : 1;
+    uji.nextTrial = (n + 1) % 3;
+    ujiAkhiri(true);
+  }
+}
+
 // ---------- Tombol (GPIO 13) ----------
 void klik(int n) {
   if (n == 1) {                                   // mode Auto/Manual
@@ -483,6 +723,12 @@ void klik(int n) {
     handleCmd("K:R"); beepRaw(4, 60);
   } else if (n == 5) {                            // masuk mode kalibrasi
     setPump(false, 0); calUntil = millis() + 60000UL; beepRaw(5, 60);
+  } else if (n == 10) {                           // hapus semua data uji
+    ujMode = UJ_NONE; ujiReset(); ujiSave(); beepRaw(3, 200);
+  } else if (n >= 6 && n <= 9) {
+    if (ujMode != UJ_NONE || calActive()) { beepRaw(1, 700); return; }   // masih ada proses lain
+    if (n == 6) ujiSensor();                                             // titik uji 1-3
+    else ujiMulai(n == 7 ? UJ_AKT : (n == 8 ? UJ_SIS : UJ_SIRAM));       // 7: titik 4-6, 8: titik 7, 9: percobaan siram
   }
 }
 
@@ -540,6 +786,7 @@ void setup() {
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_SOIL, ADC_11db);
   loadCfg();
+  ujiLoad();
   
   dht = new DHT(PIN_DHT, dhtType);
   dht->begin();
@@ -556,7 +803,7 @@ void setup() {
 }
 
 void loop() {
-  button(); control(); alarms(); soilLeds(); checkSched();
+  button(); control(); ujiLoop(); alarms(); soilLeds(); checkSched();
   if (millis() - lastSense >= 2000) { lastSense = millis(); readSensors(); }
   if (activeNet == NET_STA && WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > 30000) { lastWifiTry = millis(); WiFi.reconnect(); }
   server.handleClient();
