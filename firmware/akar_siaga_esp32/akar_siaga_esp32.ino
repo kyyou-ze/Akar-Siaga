@@ -788,6 +788,19 @@ void setup() {
   analogSetPinAttenuation(PIN_SOIL, ADC_11db);
   loadCfg();
   ujiLoad();
+
+  // Pemulihan: tombol ditahan 2 detik saat alat dinyalakan -> paksa mode AP + sandi bawaan
+  delay(100);
+  if (digitalRead(PIN_BTN) == LOW) {
+    unsigned long t = millis();
+    while (digitalRead(PIN_BTN) == LOW && millis() - t < 2000) delay(10);
+    if (millis() - t >= 2000) {
+      netMode = NET_AP; apPass = "akarsiaga123";
+      prefs.putInt("net", NET_AP); prefs.putString("apw", apPass);
+      beepRaw(4, 150);                    // 4 bunyi = pemulihan berhasil
+    }
+    while (digitalRead(PIN_BTN) == LOW) delay(10);   // tunggu tombol dilepas agar tidak terhitung klik
+  }
   
   dht = new DHT(PIN_DHT, dhtType);
   dht->begin();
